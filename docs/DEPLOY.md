@@ -41,11 +41,11 @@ BOT_TOKEN=你的Token ADMIN_IDS=你的数字ID python3 baize_tg_index.py bot
 ## 第 4 步：网页版 + 后台（可选，同一台机器）
 
 ```bash
-BAIZE_ADMIN_KEY=你自己的强口令 HOST=0.0.0.0 PORT=8766 python3 baize_tg_index.py serve
+BAIZE_ADMIN_KEY=至少16位随机强口令 python3 baize_tg_index.py serve   # 默认只绑 127.0.0.1，公网走反代 HTTPS
 ```
 
 - 用户页：搜索 / 免费提交 / 下单买推荐位 / 查订单。
-- 后台：`http://你的地址:8766/admin?key=你的强口令`，点按钮审核、核验开通。
+- 后台：打开 `/admin` 输口令登录（口令不再放 URL），点按钮审核、核验开通；登录限流防爆破。公网部署见 docs/SECURITY.md。
 - 对外公开前务必用 HTTPS 反向代理（Caddy/Nginx），不要裸奔 HTTP 后台。
 
 ## 第 5 步：收款核验流程（赚钱闭环）
