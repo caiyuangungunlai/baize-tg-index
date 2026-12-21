@@ -74,6 +74,9 @@ class TestIndex(unittest.TestCase):
         self.assertIn("BAIZE", B.handle_text(self.conn, "/start"))
         self.assertIn("OpenAI", B.handle_text(self.conn, "/search OpenAI"))
         self.assertIn("无管理员权限", B.handle_text(self.conn, "/admin", uid="9", admins={"1"}))
+        admin = B.handle_text(self.conn, "/admin", uid="1", admins={"1"})
+        self.assertIn("已审核资源：", admin); self.assertIn("已核验收入：¥", admin)
+        self.assertNotIn("resources_approved", admin); self.assertNotIn("{'", admin)
         self.assertIn("12345", B.handle_text(self.conn, "/myid", uid="12345"))
         self.assertIn("¥299", B.handle_text(self.conn, "/plans"))
         self.assertIn("¥199", B.handle_callback(self.conn, "plans"))
@@ -93,3 +96,16 @@ class TestIndex(unittest.TestCase):
 
 if __name__ == "__main__":
     unittest.main()
+
+class TestMaintain(unittest.TestCase):
+    def test_maintain_seed_sync_and_report(self):
+        conn = B.db(os.path.join(tempfile.mkdtemp(), 'm.db'))
+        r = B.maintain(conn)
+        self.assertEqual(r["seed_added"], 48)
+        self.assertEqual(r["stats"]["resources_approved"], 48)
+        self.assertTrue(r["manual_recheck_due"])  # 未联网时种子列待核验
+        r2 = B.maintain(conn)
+        self.assertEqual(r2["seed_added"], 0)  # 幂等，不重复收录
+    def test_check_seed_url_rejects_private(self):
+        self.assertEqual(B._check_seed_url("https://127.0.0.1/admin"), "invalid")
+        self.assertEqual(B._check_seed_url("http://example.com"), "invalid")
