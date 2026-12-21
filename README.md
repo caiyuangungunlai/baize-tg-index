@@ -11,51 +11,71 @@ opc|白泽出品：学白泽，知万物；用 AI，创未来。
 ```bash
 git clone https://github.com/caiyuangungunlai/baize-tg-index
 cd baize-tg-index
-python3 baize_tg_index.py demo     # 种子资源 + 搜索/提交/审核/广告演示
-python3 baize_tg_index.py serve    # 网页版 http://127.0.0.1:8766
-python3 baize_tg_index.py search "AI Agent"
-python3 baize_tg_index.py stats
+python3 baize_tg_index.py demo     # 48 条种子 + 搜索 + 下单→核验→Sponsored 全流程演示
+python3 baize_tg_index.py serve    # 网页版 http://127.0.0.1:8766（搜索/提交/下单/查订单）
+python3 baize_tg_index.py plans    # 付费推荐位价目
+python3 baize_tg_index.py stats    # 收录/搜索/订单/已核验收入
 ```
 
-## 接 Telegram Bot
+## 接 Telegram Bot（傻瓜步骤见 [docs/DEPLOY.md](docs/DEPLOY.md)）
 
-1. 在 Telegram 找 **@BotFather** → `/newbot`，名称建议 `BAIZE Global Index`，用户名试 `BaizeGlobalIndexBot`
-2. 拿到 Token 后（Token 是密码，不要发给任何人、不要提交 GitHub）：
+1. Telegram 找 **@BotFather** → `/newbot`，名称 `BAIZE Global Index`，
+   用户名试 `BaizeGlobalIndexBot`
+2. Token 是密码，不发聊天、不上 GitHub。拿到后：
 
 ```bash
-BOT_TOKEN=你的token ADMIN_IDS=你的TG数字ID python3 baize_tg_index.py bot
+BOT_TOKEN=你的Token python3 baize_tg_index.py bot
+# 给 Bot 发 /myid 拿到你的数字ID，再带管理员重启：
+BOT_TOKEN=你的Token ADMIN_IDS=你的数字ID python3 baize_tg_index.py bot
 ```
 
-Bot 命令：`/start` `/search 关键词` `/categories` `/submit 名称|链接|分类|简介` `/report` `/admin`（管理员审核）。
+Bot 命令：`/start`（按钮菜单）`/search 关键词` `/categories`
+`/submit 名称|链接|分类|简介` `/plans` `/order 套餐|资源编号|关键词`
+`/orderstatus 订单号` `/report` `/myid` `/admin`（管理员审核/核验开通）。
 
-## 功能
+## 赚钱闭环（已跑通，人工核验防假截图）
 
-- 🔍 搜索：只返回**已审核**资源，名称/简介/标签匹配
-- 📂 五大分类：AI & Agents / Web3 / Global Business / Developer Tools / Knowledge
-- ➕ 提交：授权确认必填，默认 pending，重复链接拦截
-- 🛡 审核：管理员 approve / reject / suspend，记录操作人
-- ⭐ 广告：分类/关键词/首页推广位，**明确标记 Sponsored**，到期自动失效，展示/点击统计
-- 📊 统计：搜索只存查询哈希（不存原文），点击、举报、广告数据
+```
+广告主下单 → 生成订单号 BZAD-XXXXXX → 爱发电付款备注订单号
+→ 截图私信 → 管理员 /admin confirm 核验开通 → 推荐位标记 Sponsored
+→ 到期自动失效 → stats 只统计已核验收入
+```
 
-## 变现（测试价，按真实流量调整）
+付款入口：https://afdian.com/a/opcbaize（¥99 档对齐认证服务；
+¥199/299/599/999 用自选金额付对应数并备注订单号）。
 
-| 服务 | 价格 |
+| 服务 | 价格（测试价） |
 |---|---|
 | 基础收录 | 免费 |
+| 认证审核与资料优化 | ¥99 |
 | 分类推荐 7 天 | ¥199 |
 | 关键词推荐 7 天 | ¥299 |
 | 首页精选 30 天 | ¥599 |
-| 专题推广 | ¥999 起 |
+| 专题推广 30 天 | ¥999 起 |
 
-后续：会员订阅、广告代理、商业联盟。Telegram 内数字服务按 Stars 规则。
+不承诺曝光量与转化效果；价格按真实流量调整。招募话术见
+[docs/ADVERTISER-KIT.md](docs/ADVERTISER-KIT.md)。
+
+## 功能
+
+- 🔍 搜索：只返回**已审核**资源，名称/简介/标签匹配（48 条官方网站种子起步）
+- 📂 五大分类：AI & Agents / Web3 / Global Business / Developer Tools / Knowledge
+- ➕ 提交：授权确认必填，默认 pending，重复链接拦截
+- 🛡 审核：Bot `/admin` 或网页后台（`BAIZE_ADMIN_KEY`）approve / reject / suspend
+- 💰 订单：下单、爱发电付款、截图核验开通、到期失效、取消、查单、收入统计
+- ⭐ 广告：分类/关键词/首页/专题推广位，**明确标记 Sponsored**，展示/点击统计
+- 📊 统计：搜索只存查询哈希（不存原文），点击、举报、订单数据
+- 🌐 网页版 + 落地页（`docs/index.html`，可开 GitHub Pages）+ Docker/systemd 部署
 
 ## 合规底线
 
 不抓取 Telegram 全站、不复制他人数据库、不做社工库/隐私查询、不索引未授权版权资源、
-不把平台数据用于 AI 训练。详见 [docs/COMPLIANCE.md](docs/COMPLIANCE.md)。
+不把平台数据用于 AI 训练、不刷量不暗排名。详见 [docs/COMPLIANCE.md](docs/COMPLIANCE.md)。
 
 ## 文档
 
+- [docs/DEPLOY.md](docs/DEPLOY.md) 部署傻瓜手册（BotFather→上线→收款核验）
+- [docs/ADVERTISER-KIT.md](docs/ADVERTISER-KIT.md) 广告主招募包与首单 7 天节奏
 - [docs/PRD.md](docs/PRD.md) 产品需求与路线
 - [docs/MONETIZATION.md](docs/MONETIZATION.md) 变现与收入模型（假设，非承诺）
 - [docs/COMPLIANCE.md](docs/COMPLIANCE.md) 合规与安全
@@ -64,7 +84,7 @@ Bot 命令：`/start` `/search 关键词` `/categories` `/submit 名称|链接|�
 ## 测试
 
 ```bash
-python3 -m unittest discover -s tests -v
+python3 -m unittest discover -s tests -v   # 8 项：提交审核/种子/订单全流程/Bot/网页
 ```
 
-MIT License。收入数字均为模型假设，不构成承诺。
+MIT License。收入数字均为模型假设或演示订单，不构成承诺。
