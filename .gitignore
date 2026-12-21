@@ -2,3 +2,8 @@
 *.db
 __pycache__/
 .pytest_cache/
+.env.*
+!.env.example
+*.db-wal
+*.db-shm
+*.log
