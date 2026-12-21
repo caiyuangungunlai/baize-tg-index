@@ -18,7 +18,7 @@ Compliance by design: no scraping, owner/authorized submission only,
 manual review, sponsored results always labelled, search stats store
 query hashes only. No income is promised anywhere.
 """
-import argparse, csv, hashlib, hmac, html, io, ipaddress, json, os, re, secrets, sqlite3, sys, threading, time
+import argparse, csv, hashlib, hmac, html, io, ipaddress, json, os, re, secrets, sqlite3, sys, threading, time, urllib.request, urllib.error
 from collections import defaultdict, deque
 from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
 from urllib.parse import urlparse, parse_qs
@@ -174,6 +174,9 @@ def db(path=None):
     """)
     cols = [r[1] for r in conn.execute("PRAGMA table_info(click_events)")]
     if "ip_hash" not in cols: conn.execute("ALTER TABLE click_events ADD COLUMN ip_hash TEXT")
+    rcols = [r[1] for r in conn.execute("PRAGMA table_info(resources)")]
+    if "last_checked_at" not in rcols: conn.execute("ALTER TABLE resources ADD COLUMN last_checked_at INTEGER")
+    if "check_status" not in rcols: conn.execute("ALTER TABLE resources ADD COLUMN check_status TEXT DEFAULT 'unchecked'")
     try: os.chmod(path or DB_PATH, 0o600)  # 数据库文件仅属主可读写
     except OSError: pass
     for slug, name, desc in CATEGORIES:
@@ -447,6 +450,86 @@ def seed(conn):
             review(conn, rid, "approve", "editorial"); n += 1
         except ValueError: pass
     return n
+
+def _check_seed_url(url, timeout=5):
+    """只核验编辑种子（官方公开网站）的链接是否还活着。
+    用户提交的链接服务器永不抓取（防 SSRF），只标记待人工复核。
+    重定向逐跳用 valid_url 复验，拒绝跳到内网/非 https。"""
+    class NoRedirect(urllib.request.HTTPRedirectHandler):
+        def redirect_request(self, req, fp, code, msg, headers, newurl):
+            return None
+    opener = urllib.request.build_opener(NoRedirect)
+    cur = url
+    for _ in range(4):
+        if not valid_url(cur): return "invalid"
+        req = urllib.request.Request(cur, method="HEAD",
+              headers={"User-Agent": "BAIZE-TG-INDEX-linkcheck/1.0"})
+        try:
+            with opener.open(req, timeout=timeout) as r:
+                return "ok" if r.status < 400 else f"http_{r.status}"
+        except urllib.error.HTTPError as e:
+            if e.code in (301, 302, 303, 307, 308):
+                loc = e.headers.get("Location", "")
+                from urllib.parse import urljoin
+                cur = urljoin(cur, loc); continue
+            if e.code in (403, 405):  # 部分官网拒 HEAD/机器人，不等于失效
+                return "blocked_unverified"
+            return f"http_{e.code}"
+        except Exception:
+            return "unreachable"
+    return "too_many_redirects"
+
+def maintain(conn, online=False, stale_days=30, limit=60):
+    """持续运营自动化（建议每天定时跑一次，见 docs/AUTOMATION.md）：
+    1) 种子同步：新种子自动收录，已有种子简介/标签自动更新；
+    2) 广告/订单到期自动失效下线；
+    3) 种子链接定期核验（online=True 才联网，只查编辑种子，
+       连续失效只标记不自动删除，人工确认后 suspend）；
+    4) 用户提交资源超 stale_days 未复核的，列入待人工复核清单；
+    5) 待审核积压与待付款订单汇总，供管理员一键处理。
+    人工只保留两件事：审核提交、核验付款截图（防假截图/防垃圾资源）。"""
+    now = int(time.time()); report = {}
+    report["seed_added"] = seed(conn)
+    updated = 0
+    for name, url, typ, cat, lang, desc, tags in SEED:
+        cur = conn.execute(
+            "UPDATE resources SET name=?,description=?,tags=?,category=? "
+            "WHERE url=? AND source_method='editorial_submission' "
+            "AND (name!=? OR description!=? OR tags!=? OR category!=?)",
+            (name, desc, tags, cat, url, name, desc, tags, cat))
+        updated += cur.rowcount
+    conn.commit(); report["seed_updated"] = updated
+    report["orders_expired"] = expire_orders(conn)
+    stale_before = now - stale_days * 86400
+    due = [dict(r) for r in conn.execute(
+        "SELECT id,name,url,source_method,last_checked_at FROM resources "
+        "WHERE status='approved' AND (last_checked_at IS NULL OR last_checked_at<?) "
+        "ORDER BY COALESCE(last_checked_at,0) LIMIT ?", (stale_before, int(limit)))]
+    checked, dead, manual = 0, [], []
+    for r in due:
+        if r["source_method"] == "editorial_submission" and online:
+            st = _check_seed_url(r["url"]); checked += 1
+            conn.execute("UPDATE resources SET last_checked_at=?,check_status=? WHERE id=?",
+                         (now, st, r["id"]))
+            if st not in ("ok", "blocked_unverified"):
+                dead.append({"id": r["id"], "name": r["name"], "url": r["url"], "check_status": st})
+        elif r["source_method"] == "editorial_submission":
+            manual.append({"id": r["id"], "name": r["name"], "reason": "种子待联网核验（加 --online）"})
+        else:
+            manual.append({"id": r["id"], "name": r["name"], "reason": "用户提交资源待人工复核（服务器不抓取用户链接）"})
+    conn.commit()
+    report["seed_checked_online"] = checked
+    report["seed_dead_suspects"] = dead
+    report["manual_recheck_due"] = manual
+    report["pending_review"] = [dict(r) for r in conn.execute(
+        "SELECT id,name,url,category,created_at FROM resources WHERE status='pending' ORDER BY created_at LIMIT 50")]
+    report["pending_payment_orders"] = [dict(r) for r in conn.execute(
+        "SELECT order_no,plan,amount,advertiser,created_at FROM orders WHERE status='pending_payment' ORDER BY created_at LIMIT 50")]
+    report["stats"] = stats(conn)
+    audit(conn, "maintain", "maintain",
+          f"seed+{report['seed_added']} upd{updated} expired{report['orders_expired']} checked{checked} dead{len(dead)}")
+    return report
+
 
 def plans_text():
     lines = ["⭐ BAIZE TG INDEX 付费推荐位（测试价，按真实流量调整，不承诺曝光/转化）"]
@@ -864,9 +947,21 @@ def handle_text(conn, text, uid="local", admins=()):
         except ValueError as e: return f"⚠️ {e}"
         pend = conn.execute("SELECT id,name,url FROM resources WHERE status='pending'").fetchall()
         ords = conn.execute("SELECT order_no,plan,amount,status FROM orders WHERE status='pending_payment'").fetchall()
-        return ("待审核：\n" + ("\n".join(f"BZ-{r['id']} {r['name']} {r['url']}" for r in pend) or "无")
-                + "\n待核验订单：\n" + ("\n".join(f"{o['order_no']} {o['plan']} ¥{o['amount']:g}" for o in ords) or "无")
-                + f"\n统计：{stats(conn)}\n命令：/admin approve 编号 | /admin confirm 订单号")
+        st = stats(conn)
+        return ("📊 BAIZE 数据后台\n\n"
+                "待审核：\n" + ("\n".join(f"BZ-{r['id']} {r['name']} {r['url']}" for r in pend) or "无")
+                + "\n\n待核验订单：\n" + ("\n".join(f"{o['order_no']} {o['plan']} ¥{o['amount']:g}" for o in ords) or "无")
+                + "\n\n—— 数据统计 ——\n"
+                + f"已审核资源：{st['resources_approved']} 条\n"
+                + f"待审核资源：{st['resources_pending']} 条\n"
+                + f"搜索次数：{st['searches']} 次\n"
+                + f"点击次数：{st['clicks']} 次\n"
+                + f"在投推荐位：{st['ads_active']} 个\n"
+                + f"待付款订单：{st['orders_pending_payment']} 单\n"
+                + f"已付款订单：{st['orders_paid']} 单\n"
+                + f"已核验收入：¥{st['revenue_confirmed_cny']:g}\n"
+                + f"待处理举报：{st['reports_open']} 条\n\n"
+                + "操作：\n通过审核：/admin approve 编号\n开通订单：/admin confirm 订单号")
     return "发送 /help 查看功能，或 /search 关键词 搜索资源。"
 
 def run_bot():
@@ -923,6 +1018,10 @@ def main(argv=None):
     sub = ap.add_subparsers(dest="cmd")
     for c in ("demo", "serve", "bot", "stats", "dashboard", "categories", "plans", "seed", "export"):
         sub.add_parser(c)
+    mt = sub.add_parser("maintain"); mt.add_argument("--online", action="store_true", help="联网核验编辑种子链接")
+    mt.add_argument("--stale-days", type=int, default=30)
+    for c in ():
+        sub.add_parser(c)
     s = sub.add_parser("search"); s.add_argument("query", nargs="*", default=[]); s.add_argument("--category")
     sm = sub.add_parser("submit"); sm.add_argument("--name", required=True); sm.add_argument("--url", required=True)
     sm.add_argument("--category", default="ai-agents"); sm.add_argument("--type", default="channel")
@@ -954,6 +1053,8 @@ def main(argv=None):
         print("Bot 上线傻瓜步骤: docs/DEPLOY.md")
     elif a.cmd == "serve": serve()
     elif a.cmd == "bot": return run_bot()
+    elif a.cmd == "maintain":
+        print(json.dumps(maintain(conn, online=a.online, stale_days=a.stale_days), ensure_ascii=False, indent=2))
     elif a.cmd == "seed": print(f"种子新增 {seed(conn)} 条，当前已审核 {stats(conn)['resources_approved']} 条")
     elif a.cmd == "plans": print(plans_text())
     elif a.cmd == "stats": print(json.dumps(stats(conn), ensure_ascii=False, indent=2))
