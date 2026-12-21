@@ -15,6 +15,7 @@ python3 baize_tg_index.py demo     # 48 条种子 + 搜索 + 下单→核验→S
 python3 baize_tg_index.py serve    # 网页版 http://127.0.0.1:8766（搜索/提交/下单/查订单）
 python3 baize_tg_index.py plans    # 付费推荐位价目
 python3 baize_tg_index.py stats    # 收录/搜索/订单/已核验收入
+python3 baize_tg_index.py dashboard # 后台看板数据 JSON（网页看板在 /admin 登录后）
 ```
 
 ## 接 Telegram Bot（傻瓜步骤见 [docs/DEPLOY.md](docs/DEPLOY.md)）
@@ -64,7 +65,7 @@ Bot 命令：`/start`（按钮菜单）`/search 关键词` `/categories`
 - 🛡 审核：Bot `/admin` 或网页后台（`BAIZE_ADMIN_KEY`）approve / reject / suspend
 - 💰 订单：下单、爱发电付款、截图核验开通、到期失效、取消、查单、收入统计
 - ⭐ 广告：分类/关键词/首页/专题推广位，**明确标记 Sponsored**，展示/点击统计
-- 📊 统计：搜索只存查询哈希（不存原文），点击、举报、订单数据
+- 📊 后台数据看板：`/admin` 登录直接看——资源/提交者/广告主/搜索/点击/订单/已核验收入卡片，近14天趋势图、分类与收入分布图、点击 Top 10，手机可看；收入只算已核验订单
 - 🌐 网页版 + 落地页（`docs/index.html`，可开 GitHub Pages）+ Docker/systemd 部署
 
 ## 安全加固（防攻击）
@@ -80,7 +81,8 @@ Bot 命令：`/start`（按钮菜单）`/search 关键词` `/categories`
 
 ## 文档
 
-- [docs/DEPLOY.md](docs/DEPLOY.md) 部署傻瓜手册（BotFather→上线→收款核验）
+- [docs/GO-LIVE.md](docs/GO-LIVE.md) 落地傻瓜手册（今晚30分钟：建Bot→看后台→收款→首单）
+- [docs/DEPLOY.md](docs/DEPLOY.md) 部署手册（长期运行 systemd/Docker）
 - [docs/ADVERTISER-KIT.md](docs/ADVERTISER-KIT.md) 广告主招募包与首单 7 天节奏
 - [docs/PRD.md](docs/PRD.md) 产品需求与路线
 - [docs/MONETIZATION.md](docs/MONETIZATION.md) 变现与收入模型（假设，非承诺）
@@ -91,7 +93,7 @@ Bot 命令：`/start`（按钮菜单）`/search 关键词` `/categories`
 ## 测试
 
 ```bash
-python3 -m unittest discover -s tests -v   # 22 项：功能 8 + 攻击用例 14（注入/XSS/CSRF/SSRF/爆破/限流）
+python3 -m unittest discover -s tests -v   # 25 项：功能 8 + 看板 3 + 攻击用例 14（注入/XSS/CSRF/SSRF/爆破/限流）
 ```
 
 MIT License。收入数字均为模型假设或演示订单，不构成承诺。
