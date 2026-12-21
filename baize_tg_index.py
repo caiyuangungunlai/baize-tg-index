@@ -216,6 +216,7 @@ def submit(conn, name, url, resource_type="channel", category="ai-agents", langu
             (name, url.strip(), resource_type, category, language or "zh", description, tags, 1, clean_text(submitted_by, 64), int(time.time())))
         conn.commit(); audit(conn, submitted_by, "submit", f"resource={cur.lastrowid}"); return cur.lastrowid
     except sqlite3.IntegrityError:
+        conn.rollback()  # 不回滚会留写事务锁库（重启 serve 时种子重复提交触发）
         raise ValueError("该链接已收录/已提交，请勿重复提交")
 
 def review(conn, rid, action, admin="admin"):
@@ -644,7 +645,7 @@ SECURITY_HEADERS = [
 def serve(port=None, host=None):
     port = port or int(os.environ.get("PORT", "8766"))
     host = host or os.environ.get("HOST", "127.0.0.1")  # 默认只绑本机；公网部署走反代 HTTPS
-    seed(db())
+    _c = db(); seed(_c); _c.commit(); _c.close()
     class H(BaseHTTPRequestHandler):
         server_version = "BAIZE"; sys_version = ""  # 不暴露 Python 版本
         timeout = 15  # 慢连接超时，防 Slowloris 占线程
