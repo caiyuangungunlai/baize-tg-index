@@ -4,11 +4,24 @@ After=network-online.target
 
 [Service]
 WorkingDirectory=/opt/baize-tg-index
-Environment=BOT_TOKEN=REPLACE_WITH_YOUR_TOKEN
-Environment=ADMIN_IDS=REPLACE_WITH_YOUR_TG_ID
+# Secrets live in this file (chmod 600), never in the unit or git:
+#   BOT_TOKEN=...  ADMIN_IDS=...  BAIZE_ADMIN_KEY=...(>=16 chars)
+EnvironmentFile=/etc/baize-tg-index.env
+Environment=BAIZE_DB=/var/lib/baize-tg-index/baize_tg_index.db
+StateDirectory=baize-tg-index
 ExecStart=/usr/bin/python3 baize_tg_index.py bot
 Restart=always
 RestartSec=5
+# Sandbox hardening
+DynamicUser=yes
+NoNewPrivileges=yes
+PrivateTmp=yes
+ProtectSystem=strict
+ProtectHome=yes
+ProtectKernelTunables=yes
+ProtectControlGroups=yes
+RestrictAddressFamilies=AF_INET AF_INET6
+LockPersonality=yes
 
 [Install]
 WantedBy=multi-user.target
