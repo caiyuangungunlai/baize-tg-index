@@ -428,7 +428,7 @@ a{color:#8a6d2f}.msg{background:#fff8e6;border:1px solid #B28D3E;border-radius:1
 <textarea name="description" placeholder="简介"></textarea><input name="tags" placeholder="标签，逗号分隔">
 <label><input type="checkbox" name="permission" style="width:auto"> 我拥有该资源或已获得提交及展示授权，内容合法合规</label><br>
 <button>提交审核</button></form>
-<p>opc|白泽 · 学白泽，知万物；用 AI，创未来。基础收录免费，推广明码标价。</p>
+<p>opc|白泽 · 借AI之翼，立财富之基，守修行之魂。基础收录免费，推广明码标价。</p>
 </body></html>"""
 
 def render(conn, q="", cat="", msg=""):
