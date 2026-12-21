@@ -1,5 +1,9 @@
 # BAIZE TG INDEX｜白泽全球资源索引
 
+> 🤖 **机器人已上线，直接用：[@BaizeGlobalIndexBot](https://t.me/BaizeGlobalIndexBot)**
+> 在 Telegram 打开就能搜索资源、免费提交收录、购买付费推荐位。
+> 资源自动更新、广告到期自动下线，持续运营机制见 [docs/AUTOMATION.md](docs/AUTOMATION.md)。
+
 **WHITE SPACE / BAIZE · Project 001** — AI + Web3 + 全球商业综合资源索引。
 opc|白泽出品：借AI之翼，立财富之基，守修行之魂。
 
@@ -16,6 +20,7 @@ python3 baize_tg_index.py serve    # 网页版 http://127.0.0.1:8766（搜索/�
 python3 baize_tg_index.py plans    # 付费推荐位价目
 python3 baize_tg_index.py stats    # 收录/搜索/订单/已核验收入
 python3 baize_tg_index.py dashboard # 后台看板数据 JSON（网页看板在 /admin 登录后）
+python3 baize_tg_index.py maintain --online # 每日自动维护：种子同步/链接核验/到期下线/积压报告
 ```
 
 ## 接 Telegram Bot（傻瓜步骤见 [docs/DEPLOY.md](docs/DEPLOY.md)）
