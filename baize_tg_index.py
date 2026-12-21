@@ -376,6 +376,67 @@ def stats(conn):
             "revenue_confirmed_cny": one("SELECT COALESCE(SUM(amount),0) FROM orders WHERE status IN ('paid_active','paid_done','completed')"),
             "reports_open": one("SELECT COUNT(*) FROM reports WHERE status='open'")}
 
+def dashboard_data(conn, days=14):
+    """后台看板数据（只读聚合）。收入只算已核验订单；用户数是提交者/广告主
+    去重代理指标——Bot 未建用户表，不把搜索次数冒充用户数。"""
+    expire_orders(conn)
+    days = max(1, min(int(days), 90))
+    now = int(time.time()); start_day = now - (now % 86400) - (days - 1) * 86400
+    one = lambda sql, p=(): conn.execute(sql, p).fetchone()[0]
+    def grouped(sql, p=()):
+        return [{"label": str(r[0] or "未知"), "value": r[1]} for r in conn.execute(sql, p)]
+    def daily(table, col, extra="", agg="COUNT(*)"):
+        rows = {r[0]: r[1] for r in conn.execute(
+            f"SELECT date({col},'unixepoch','localtime'),{agg} FROM {table} "
+            f"WHERE {col}>=? {extra} GROUP BY 1", (start_day,))}
+        out = []
+        for i in range(days):
+            d = time.strftime("%Y-%m-%d", time.localtime(start_day + i * 86400))
+            out.append({"date": d, "value": rows.get(d, 0) or 0})
+        return out
+    paid = "status IN ('paid_active','paid_done','completed')"
+    cat_names = {s: n for s, n, _ in CATEGORIES}
+    by_cat = grouped("SELECT category,COUNT(*) FROM resources WHERE status='approved' GROUP BY category ORDER BY 2 DESC")
+    for x in by_cat: x["label"] = cat_names.get(x["label"], x["label"])
+    by_plan = grouped(f"SELECT plan,COALESCE(SUM(amount),0) FROM orders WHERE {paid} GROUP BY plan ORDER BY 2 DESC")
+    for x in by_plan: x["label"] = PLANS.get(x["label"], {}).get("name", x["label"])
+    top = [{"id": r["id"], "name": r["name"], "category": r["category"], "clicks": r["c"]}
+           for r in conn.execute(
+               """SELECT r.id,r.name,r.category,COUNT(c.id) c FROM resources r
+                  LEFT JOIN click_events c ON c.resource_id=r.id
+                  WHERE r.status='approved' GROUP BY r.id ORDER BY c DESC,r.id LIMIT 10""")]
+    recent_orders = [dict(r) for r in conn.execute(
+        "SELECT order_no,plan,amount,status,advertiser,created_at,paid_at,expires_at "
+        "FROM orders ORDER BY id DESC LIMIT 10")]
+    for o in recent_orders: o["plan_name"] = PLANS.get(o["plan"], {}).get("name", o["plan"])
+    return {
+        "generated_at": now, "days": days, "kpi": {
+            **stats(conn),
+            "resources_total": one("SELECT COUNT(*) FROM resources"),
+            "resources_rejected": one("SELECT COUNT(*) FROM resources WHERE status='rejected'"),
+            "submitters": one("SELECT COUNT(DISTINCT submitted_by) FROM resources "
+                              "WHERE submitted_by IS NOT NULL AND submitted_by!='editorial'"),
+            "advertisers": one("SELECT COUNT(DISTINCT advertiser) FROM orders WHERE advertiser!=''"),
+            "orders_total": one("SELECT COUNT(*) FROM orders"),
+            "revenue_pending_cny": one("SELECT COALESCE(SUM(amount),0) FROM orders WHERE status='pending_payment'"),
+            "impressions": one("SELECT COALESCE(SUM(impressions),0) FROM ad_campaigns"),
+            "ad_clicks": one("SELECT COALESCE(SUM(clicks),0) FROM ad_campaigns"),
+        },
+        "resources_by_category": by_cat,
+        "resources_by_status": grouped("SELECT status,COUNT(*) FROM resources GROUP BY status ORDER BY 2 DESC"),
+        "orders_by_status": grouped("SELECT status,COUNT(*) FROM orders GROUP BY status ORDER BY 2 DESC"),
+        "revenue_by_plan": by_plan,
+        "trend": {
+            "searches": daily("search_events", "created_at"),
+            "clicks": daily("click_events", "created_at"),
+            "submissions": daily("resources", "created_at"),
+            "orders": daily("orders", "created_at"),
+            "revenue_cny": daily("orders", "paid_at", f"AND {paid}", "COALESCE(SUM(amount),0)"),
+        },
+        "top_resources": top, "recent_orders": recent_orders,
+        "note": "收入只统计已核验订单；用户为提交者/广告主去重代理指标，非 Bot 注册用户数。",
+    }
+
 def seed(conn):
     n = 0
     for name, url, typ, cat, lang, desc, tags in SEED:
@@ -473,10 +534,40 @@ def valid_session(key, value):
 def csrf_token(key, session):
     return hmac.new(key.encode(), ("csrf:" + session).encode(), hashlib.sha256).hexdigest()[:32]
 
-ADMIN_CSS = ("<style>body{font-family:system-ui;background:#FAF6EE;padding:24px;max-width:880px;margin:auto}"
-             ".card{background:#fff;border:1px solid #e8dcc0;border-radius:12px;padding:14px;margin:10px 0}"
+ADMIN_CSS = ("<style>body{font-family:system-ui;background:#FAF6EE;color:#4A3F33;padding:24px;max-width:1080px;margin:auto}"
+             "h1,h2{color:#5A4A38}.card{background:#fff;border:1px solid #e8dcc0;border-radius:12px;padding:14px;margin:10px 0}"
+             ".kpis{display:grid;grid-template-columns:repeat(auto-fit,minmax(150px,1fr));gap:10px}"
+             ".kpi{background:#fff;border:1px solid #e8dcc0;border-radius:12px;padding:14px}"
+             ".kpi b{display:block;font-size:26px;color:#5A4A38}.kpi span{color:#8a7a5f;font-size:13px}"
+             ".grid{display:grid;grid-template-columns:repeat(auto-fit,minmax(300px,1fr));gap:10px}"
+             "table{width:100%;border-collapse:collapse}td,th{padding:7px;border-bottom:1px solid #f0e4c8;text-align:left}"
              "button{background:#B28D3E;color:#fff;border:0;padding:8px 16px;border-radius:8px;cursor:pointer}"
              "input{padding:10px;border:1px solid #d8c9a8;border-radius:8px;width:100%;box-sizing:border-box;margin:6px 0}</style>")
+
+def _bar_chart(title, items, unit=""):
+    """纯内联 SVG 横向条形图：无外部 JS，适配 CSP 与手机。"""
+    items = items or [{"label": "暂无数据", "value": 0}]
+    mx = max((float(x["value"]) for x in items), default=0) or 1
+    rows = ""
+    for x in items:
+        w = max(2, int(220 * float(x["value"]) / mx)) if x["value"] else 2
+        rows += (f'<div style="margin:7px 0"><span style="display:inline-block;width:130px;vertical-align:top">'
+                 f'{html.escape(str(x["label"]))}</span>'
+                 f'<svg width="230" height="16" role="img"><rect width="{w}" height="16" rx="4" fill="#B28D3E"/></svg> '
+                 f'<b>{x["value"]:g}{unit}</b></div>')
+    return f'<div class="card"><h3>{html.escape(title)}</h3>{rows}</div>'
+
+def _trend_chart(title, series, unit=""):
+    mx = max((float(x["value"]) for x in series), default=0) or 1
+    bars = ""
+    for x in series:
+        hgt = max(2, int(90 * float(x["value"]) / mx)) if x["value"] else 2
+        bars += (f'<span title="{x["date"]}：{x["value"]:g}{unit}" style="display:inline-block;vertical-align:bottom;'
+                 f'width:22px;height:{hgt}px;margin:0 2px;background:#B28D3E;border-radius:4px 4px 0 0"></span>')
+    total = sum(float(x["value"]) for x in series)
+    return (f'<div class="card"><h3>{html.escape(title)}（近{len(series)}天合计 {total:g}{unit}）</h3>'
+            f'<div style="min-height:96px">{bars}</div>'
+            f'<p style="color:#8a7a5f">{series[0]["date"]} → {series[-1]["date"]}，悬停/长按看单日数值</p></div>')
 
 def login_page(msg=""):
     return ("<!doctype html><html lang=zh><head><meta charset=utf-8>"
@@ -488,19 +579,46 @@ def login_page(msg=""):
               "<button>登录</button></form></body></html>")
 
 def admin_page(conn, csrf=""):
+    d = dashboard_data(conn); k = d["kpi"]
     pend = conn.execute("SELECT * FROM resources WHERE status='pending' ORDER BY id").fetchall()
     orders = conn.execute("SELECT * FROM orders ORDER BY id DESC LIMIT 30").fetchall()
     logs = conn.execute("SELECT * FROM audit_log ORDER BY id DESC LIMIT 20").fetchall()
-    h = f"<h1>BAIZE 后台</h1><p>{html.escape(json.dumps(stats(conn), ensure_ascii=False))}</p>"
+    cards = [("已审核资源", k["resources_approved"]), ("待审核", k["resources_pending"]),
+             ("提交者(去重)", k["submitters"]), ("广告主(去重)", k["advertisers"]),
+             ("累计搜索", k["searches"]), ("累计点击", k["clicks"]),
+             ("订单总数", k["orders_total"]), ("待付款订单", k["orders_pending_payment"]),
+             ("已核验收入 ¥", f'{k["revenue_confirmed_cny"]:g}'),
+             ("待核验金额 ¥", f'{k["revenue_pending_cny"]:g}'),
+             ("在投推荐位", k["ads_active"]), ("待处理举报", k["reports_open"])]
+    h = "<h1>BAIZE 后台数据看板</h1>"
+    h += f'<p>{html.escape(d["note"])} 数据更新：{time.strftime("%Y-%m-%d %H:%M", time.localtime(d["generated_at"]))} · <a href="/admin/dashboard.json">导出 JSON</a></p>'
     h += ('<form method=post action=/admin/logout>'
           f'<input type=hidden name=csrf value="{html.escape(csrf, quote=True)}"><button>退出登录</button></form>')
+    h += '<div class="kpis">' + "".join(
+        f'<div class="kpi"><span>{html.escape(t)}</span><b>{html.escape(str(v))}</b></div>' for t, v in cards) + "</div>"
+    h += '<div class="grid">'
+    h += _trend_chart("搜索趋势", d["trend"]["searches"], " 次")
+    h += _trend_chart("已核验收入趋势", d["trend"]["revenue_cny"], " 元")
+    h += _trend_chart("新提交趋势", d["trend"]["submissions"], " 条")
+    h += _trend_chart("新订单趋势", d["trend"]["orders"], " 单")
+    h += _bar_chart("资源分类分布", d["resources_by_category"], " 条")
+    h += _bar_chart("资源状态", d["resources_by_status"], " 条")
+    h += _bar_chart("订单状态", d["orders_by_status"], " 单")
+    h += _bar_chart("收入构成（已核验）", d["revenue_by_plan"], " 元")
+    h += "</div>"
+    h += '<div class="card"><h3>点击 Top 10 资源</h3><table><tr><th>编号</th><th>名称</th><th>分类</th><th>点击</th></tr>'
+    h += "".join(f'<tr><td>{r["id"]}</td><td>{html.escape(r["name"])}</td>'
+                 f'<td>{html.escape(r["category"] or "")}</td><td>{r["clicks"]}</td></tr>'
+                 for r in d["top_resources"]) + "</table></div>"
     h += "<h2>待审核资源</h2>"
+    if not pend: h += '<div class="card">暂无待审核，干得漂亮。</div>'
     for r in pend:
         h += (f'<div class="card">BZ-{r["id"]} {html.escape(r["name"])} {html.escape(r["url"])} [{html.escape(r["category"] or "")}]'
               f'<form method="post" action="/admin/action"><input type="hidden" name="csrf" value="{html.escape(csrf, quote=True)}">'
               f'<input type="hidden" name="rid" value="{r["id"]}">'
               f'<button name="action" value="approve">通过</button> <button name="action" value="reject">拒绝</button></form></div>')
     h += "<h2>订单（核验爱发电截图后点开通）</h2>"
+    if not orders: h += '<div class="card">暂无订单。先免费收录攒资源，再按广告主招募包私信。</div>'
     for o in orders:
         h += (f'<div class="card">{o["order_no"]} {PLANS[o["plan"]]["name"]} ¥{o["amount"]:g} 资源#{o["resource_id"]} '
               f'{html.escape(o["advertiser"] or "")} {html.escape(o["contact"] or "")} 状态 {o["status"]}'
@@ -587,6 +705,9 @@ def serve(port=None, host=None):
                        + (f"，到期 {time.strftime('%Y-%m-%d', time.localtime(o['expires_at']))}" if o["expires_at"] else "")
                        ) if o else "⚠️ 订单不存在，请核对订单号"
                 return self.send_html(render(conn, "", "", html.escape(msg)))
+            if u.path == "/admin/dashboard.json":
+                if not self.authed(): return self.send_json({"error": "未登录"}, 403)
+                return self.send_json(dashboard_data(conn))
             if u.path == "/admin":
                 if len(admin_key()) < ADMIN_KEY_MIN:
                     return self.send_html(f"后台未启用：设置环境变量 BAIZE_ADMIN_KEY（至少 {ADMIN_KEY_MIN} 位强口令）后重启")
@@ -799,7 +920,7 @@ def run_bot():
 def main(argv=None):
     ap = argparse.ArgumentParser(description="BAIZE TG INDEX 白泽全球资源索引")
     sub = ap.add_subparsers(dest="cmd")
-    for c in ("demo", "serve", "bot", "stats", "categories", "plans", "seed", "export"):
+    for c in ("demo", "serve", "bot", "stats", "dashboard", "categories", "plans", "seed", "export"):
         sub.add_parser(c)
     s = sub.add_parser("search"); s.add_argument("query", nargs="*", default=[]); s.add_argument("--category")
     sm = sub.add_parser("submit"); sm.add_argument("--name", required=True); sm.add_argument("--url", required=True)
@@ -835,6 +956,7 @@ def main(argv=None):
     elif a.cmd == "seed": print(f"种子新增 {seed(conn)} 条，当前已审核 {stats(conn)['resources_approved']} 条")
     elif a.cmd == "plans": print(plans_text())
     elif a.cmd == "stats": print(json.dumps(stats(conn), ensure_ascii=False, indent=2))
+    elif a.cmd == "dashboard": print(json.dumps(dashboard_data(conn), ensure_ascii=False, indent=2))
     elif a.cmd == "categories": print("\n".join(f"{s}  {n}  {d}" for s, n, d in CATEGORIES))
     elif a.cmd == "export":
         buf = io.StringIO(); w = csv.writer(buf)
