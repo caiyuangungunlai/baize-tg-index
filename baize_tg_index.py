@@ -18,13 +18,50 @@ Compliance by design: no scraping, owner/authorized submission only,
 manual review, sponsored results always labelled, search stats store
 query hashes only. No income is promised anywhere.
 """
-import argparse, csv, hashlib, html, io, json, os, re, secrets, sqlite3, sys, time
+import argparse, csv, hashlib, hmac, html, io, ipaddress, json, os, re, secrets, sqlite3, sys, threading, time
+from collections import defaultdict, deque
 from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
 from urllib.parse import urlparse, parse_qs
 
 BASE = os.path.dirname(os.path.abspath(__file__))
 DB_PATH = os.environ.get("BAIZE_DB", os.path.join(BASE, "baize_tg_index.db"))
 AFDIAN_URL = os.environ.get("AFDIAN_URL", "https://afdian.com/a/opcbaize")
+if not AFDIAN_URL.startswith("https://"): AFDIAN_URL = "https://afdian.com/a/opcbaize"  # 防 javascript: 等注入
+MAX_BODY = 16384            # POST 请求体上限，防大包 DoS
+ADMIN_KEY_MIN = 16          # 后台口令最短长度
+SESSION_TTL = 8 * 3600
+
+class RateLimiter:
+    """滑动窗口限流（线程安全）。key 建议带 IP/用户ID。"""
+    def __init__(self): self._hits = defaultdict(deque); self._lock = threading.Lock()
+    def allow(self, key, limit, window):
+        now = time.time()
+        with self._lock:
+            q = self._hits[key]
+            while q and q[0] <= now - window: q.popleft()
+            if len(q) >= limit: return False
+            q.append(now); return True
+    def reset(self):
+        with self._lock: self._hits.clear()
+LIMITER = RateLimiter()
+
+def clean_text(v, maxlen):
+    """去控制字符（含 CRLF，防日志/响应头注入）并限长。"""
+    return re.sub(r"[\x00-\x1f\x7f]", " ", str(v or "")).strip()[:maxlen]
+
+def redact(v):
+    """日志脱敏：Bot Token / 口令绝不进日志。"""
+    out = re.sub(r"bot\d+:[A-Za-z0-9_-]+", "bot<redacted>", str(v))
+    for secret in (os.environ.get("BOT_TOKEN", ""), os.environ.get("BAIZE_ADMIN_KEY", "")):
+        if secret: out = out.replace(secret, "<redacted>")
+    return out
+
+def audit(conn, actor, action, detail=""):
+    try:
+        conn.execute("INSERT INTO audit_log(actor,action,detail,created_at) VALUES(?,?,?,?)",
+                     (clean_text(actor, 64), clean_text(action, 64), clean_text(detail, 200), int(time.time())))
+        conn.commit()
+    except sqlite3.Error: pass
 CATEGORIES = [
     ("ai-agents", "AI & Agents", "AI 产品、Agent、自动化社区"),
     ("web3", "Web3 & Blockchain", "Web3 官方项目与开发者社区"),
@@ -107,8 +144,10 @@ SEED = [
 ]
 
 def db(path=None):
-    conn = sqlite3.connect(path or DB_PATH)
+    conn = sqlite3.connect(path or DB_PATH, timeout=5)
     conn.row_factory = sqlite3.Row
+    conn.execute("PRAGMA journal_mode=WAL"); conn.execute("PRAGMA busy_timeout=5000")
+    conn.execute("PRAGMA foreign_keys=ON")
     conn.executescript("""
     CREATE TABLE IF NOT EXISTS categories(slug TEXT PRIMARY KEY,name TEXT,description TEXT);
     CREATE TABLE IF NOT EXISTS resources(
@@ -131,19 +170,42 @@ def db(path=None):
     CREATE TABLE IF NOT EXISTS search_events(id INTEGER PRIMARY KEY AUTOINCREMENT,query_hash TEXT,result_count INTEGER,created_at INTEGER);
     CREATE TABLE IF NOT EXISTS click_events(id INTEGER PRIMARY KEY AUTOINCREMENT,resource_id INTEGER,campaign_id INTEGER,created_at INTEGER);
     CREATE TABLE IF NOT EXISTS reports(id INTEGER PRIMARY KEY AUTOINCREMENT,resource_id INTEGER,reason TEXT,status TEXT DEFAULT 'open',created_at INTEGER);
+    CREATE TABLE IF NOT EXISTS audit_log(id INTEGER PRIMARY KEY AUTOINCREMENT,actor TEXT,action TEXT,detail TEXT,created_at INTEGER);
     """)
+    cols = [r[1] for r in conn.execute("PRAGMA table_info(click_events)")]
+    if "ip_hash" not in cols: conn.execute("ALTER TABLE click_events ADD COLUMN ip_hash TEXT")
+    try: os.chmod(path or DB_PATH, 0o600)  # 数据库文件仅属主可读写
+    except OSError: pass
     for slug, name, desc in CATEGORIES:
         conn.execute("INSERT OR IGNORE INTO categories VALUES(?,?,?)", (slug, name, desc))
     conn.commit()
     return conn
 
 def valid_url(u):
-    p = urlparse(u or "")
-    return p.scheme == "https" and bool(p.netloc) and "." in p.netloc
+    """只允许公网 https。服务器从不抓取用户 URL（防 SSRF 本体），
+    这里再拦内网/回环/保留地址、localhost、URL 内嵌账号、非 443 端口、
+    空白与控制字符（防跳转响应头注入）。"""
+    u = str(u or "")
+    if not u or len(u) > 500 or re.search(r"[\s\x00-\x1f\x7f\"<>]", u): return False
+    p = urlparse(u)
+    if p.scheme != "https" or not p.hostname or p.username or p.password: return False
+    try:
+        if p.port not in (None, 443): return False
+    except ValueError: return False
+    host = p.hostname.lower().rstrip(".")
+    if host == "localhost" or host.endswith((".local", ".internal", ".lan", ".home")): return False
+    try:
+        ip = ipaddress.ip_address(host)
+        return ip.is_global  # 私有/回环/链路本地/保留地址一律拒绝
+    except ValueError:
+        return "." in host and bool(re.fullmatch(r"[a-z0-9.-]+", host))
 
 def submit(conn, name, url, resource_type="channel", category="ai-agents", language="zh",
            description="", tags="", permission=False, submitted_by="web"):
-    if not (2 <= len(name.strip()) <= 80): raise ValueError("名称需 2-80 字")
+    name, description, tags = clean_text(name, 80), clean_text(description, 500), clean_text(tags, 200)
+    language = clean_text(language, 10)
+    if not (2 <= len(name) <= 80): raise ValueError("名称需 2-80 字")
+    if not re.fullmatch(r"[a-z]{2}(-[A-Z]{2})?", language or "zh"): raise ValueError("语言代码不合法")
     if not valid_url(url): raise ValueError("链接必须是有效的 https 地址")
     if resource_type not in TYPES: raise ValueError(f"类型必须是 {TYPES}")
     if category not in [c[0] for c in CATEGORIES]: raise ValueError("分类不存在")
@@ -151,17 +213,20 @@ def submit(conn, name, url, resource_type="channel", category="ai-agents", langu
     try:
         cur = conn.execute(
             "INSERT INTO resources(name,url,resource_type,category,language,description,tags,permission_confirmed,submitted_by,created_at) VALUES(?,?,?,?,?,?,?,?,?,?)",
-            (name.strip(), url.strip(), resource_type, category, language, description[:500], tags, 1, submitted_by, int(time.time())))
-        conn.commit(); return cur.lastrowid
+            (name, url.strip(), resource_type, category, language or "zh", description, tags, 1, clean_text(submitted_by, 64), int(time.time())))
+        conn.commit(); audit(conn, submitted_by, "submit", f"resource={cur.lastrowid}"); return cur.lastrowid
     except sqlite3.IntegrityError:
         raise ValueError("该链接已收录/已提交，请勿重复提交")
 
 def review(conn, rid, action, admin="admin"):
+    if action not in ("approve", "reject", "suspend"): raise ValueError("审核动作不合法")
+    rid = int(rid)
     status = {"approve": "approved", "reject": "rejected", "suspend": "suspended"}[action]
     cur = conn.execute("UPDATE resources SET status=?,approved_by=?,approved_at=? WHERE id=?",
                        (status, admin, int(time.time()), rid))
     conn.commit()
     if cur.rowcount == 0: raise ValueError("资源不存在")
+    audit(conn, admin, f"review:{action}", f"resource={rid}")
     return status
 
 def get_resource(conn, rid):
@@ -169,8 +234,10 @@ def get_resource(conn, rid):
     return dict(r) if r else None
 
 def search(conn, query="", category=None, limit=10, offset=0, log=True):
-    q = (query or "").strip()
+    q = clean_text(query, 200)
     if len(q) > 80: raise ValueError("关键词长度 1-80")
+    if category and category not in [c[0] for c in CATEGORIES]: raise ValueError("分类不存在")
+    limit = max(1, min(int(limit), 50)); offset = max(0, min(int(offset), 10000))
     rows = conn.execute("SELECT * FROM resources WHERE status='approved'").fetchall()
     def hit(w, text):
         if not w: return False
@@ -225,15 +292,17 @@ def create_order(conn, plan, resource_id, advertiser="", contact="", keyword="")
     if p["placement"] and r["status"] != "approved":
         raise ValueError("该资源尚未通过审核，审核通过后才能购买推荐位")
     if plan == "keyword-7" and not keyword.strip(): raise ValueError("关键词推荐必须填写关键词")
-    order_no = "BZAD-" + secrets.token_hex(3).upper()
+    order_no = "BZAD-" + secrets.token_hex(4).upper()  # 8 位随机，防枚举查单
     conn.execute(
         "INSERT INTO orders(order_no,plan,resource_id,advertiser,contact,keyword,amount,created_at) VALUES(?,?,?,?,?,?,?,?)",
-        (order_no, plan, resource_id, advertiser[:80], contact[:120], keyword.strip()[:40], p["price"], int(time.time())))
-    conn.commit()
+        (order_no, plan, int(resource_id), clean_text(advertiser, 80), clean_text(contact, 120), clean_text(keyword, 40), p["price"], int(time.time())))
+    conn.commit(); audit(conn, advertiser or "web", "order:create", order_no)
     return order_no
 
 def get_order(conn, order_no):
-    r = conn.execute("SELECT * FROM orders WHERE order_no=?", ((order_no or "").strip().upper(),)).fetchone()
+    no = clean_text(order_no, 20).upper()
+    if not re.fullmatch(r"BZAD-[0-9A-F]{6,8}", no): return None
+    r = conn.execute("SELECT * FROM orders WHERE order_no=?", (no,)).fetchone()
     return dict(r) if r else None
 
 def confirm_order(conn, order_no, admin="admin", payment_ref=""):
@@ -250,8 +319,8 @@ def confirm_order(conn, order_no, admin="admin", payment_ref=""):
     else:
         status = "paid_done"  # verify-99: manual optimisation, no ad slot
     conn.execute("UPDATE orders SET status=?,campaign_id=?,payment_ref=?,paid_at=?,expires_at=? WHERE order_no=?",
-                 (status, campaign_id, payment_ref[:120], now, expires, o["order_no"]))
-    conn.commit()
+                 (status, campaign_id, clean_text(payment_ref, 120), now, expires, o["order_no"]))
+    conn.commit(); audit(conn, admin, "order:confirm", o["order_no"])
     return get_order(conn, o["order_no"])
 
 def cancel_order(conn, order_no, admin="admin"):
@@ -260,7 +329,7 @@ def cancel_order(conn, order_no, admin="admin"):
     if o["campaign_id"]:
         conn.execute("UPDATE ad_campaigns SET status='cancelled' WHERE id=?", (o["campaign_id"],))
     conn.execute("UPDATE orders SET status='cancelled' WHERE order_no=?", (o["order_no"],))
-    conn.commit(); return get_order(conn, o["order_no"])
+    conn.commit(); audit(conn, admin, "order:cancel", o["order_no"]); return get_order(conn, o["order_no"])
 
 def expire_orders(conn):
     now = int(time.time())
@@ -274,15 +343,25 @@ def pay_instructions(order_no, amount):
             f"付完把付款截图+订单号私信管理员，核验后立即开通推荐位（标记 Sponsored）。"
             f"未核验不开通；不承诺曝光量与转化效果。")
 
-def click(conn, resource_id, campaign_id=None):
-    conn.execute("INSERT INTO click_events(resource_id,campaign_id,created_at) VALUES(?,?,?)",
-                 (resource_id, campaign_id, int(time.time())))
+def click(conn, resource_id, campaign_id=None, ip=""):
+    resource_id = int(resource_id); campaign_id = int(campaign_id) if campaign_id else None
+    ip_hash = hashlib.sha256(str(ip).encode()).hexdigest()[:16] if ip else ""
+    now = int(time.time())
+    if ip_hash:  # 同 IP 同资源 60 秒内只计一次，防刷点击
+        dup = conn.execute("SELECT 1 FROM click_events WHERE resource_id=? AND ip_hash=? AND created_at>?",
+                           (resource_id, ip_hash, now - 60)).fetchone()
+        if dup: return
+    conn.execute("INSERT INTO click_events(resource_id,campaign_id,created_at,ip_hash) VALUES(?,?,?,?)",
+                 (resource_id, campaign_id, now, ip_hash))
     if campaign_id: conn.execute("UPDATE ad_campaigns SET clicks=clicks+1 WHERE id=?", (campaign_id,))
     conn.commit()
 
 def report(conn, resource_id, reason):
+    if not get_resource(conn, int(resource_id)): raise ValueError("资源不存在")
+    reason = clean_text(reason, 300)
+    if len(reason) < 2: raise ValueError("举报理由太短")
     cur = conn.execute("INSERT INTO reports(resource_id,reason,created_at) VALUES(?,?,?)",
-                       (resource_id, reason[:300], int(time.time()))); conn.commit(); return cur.lastrowid
+                       (int(resource_id), reason, int(time.time()))); conn.commit(); return cur.lastrowid
 
 def stats(conn):
     expire_orders(conn)
@@ -358,12 +437,12 @@ def render(conn, q="", cat="", msg=""):
     res = search(conn, q, cat or None, limit=30)
     cards = ""
     for r in res["sponsored"]:
-        cards += (f'<div class="card"><span class="sp">{r["label"]}</span> '
+        cards += (f'<div class="card"><span class="sp">{html.escape(r["label"])}</span> '
                   f'<a href="/go/{r["id"]}?camp={r["campaign_id"]}"><b>{html.escape(r["name"])}</b></a>'
                   f'<p>{html.escape(r["description"] or "")}</p></div>')
     for r in res["results"]:
         cards += (f'<div class="card"><a href="/go/{r["id"]}"><b>{html.escape(r["name"])}</b></a> '
-                  f'<span class="tag">{r["category"]}</span> <span class="tag">{r["resource_type"]}</span> '
+                  f'<span class="tag">{html.escape(r["category"] or "")}</span> <span class="tag">{html.escape(r["resource_type"] or "")}</span> '
                   f'<span class="tag">编号 {r["id"]}</span><p>{html.escape(r["description"] or "")}</p></div>')
     if not cards: cards = "<p>暂无匹配的已审核资源，欢迎提交。</p>"
     plans = "".join(f'<div class="card plan"><b>{p["name"]}</b><br><span class="gold" style="font-size:22px">¥{p["price"]}</span>'
@@ -371,89 +450,197 @@ def render(conn, q="", cat="", msg=""):
     planopts = "".join(f'<option value="{k}">{p["name"]} ¥{p["price"]}</option>' for k, p in PLANS.items())
     return (PAGE.replace("{q}", html.escape(q)).replace("{cats2}", cats).replace("{cats}", cats)
             .replace("{results}", cards).replace("{plans}", plans).replace("{planopts}", planopts)
-            .replace("{afdian}", AFDIAN_URL).replace("{nres}", str(st["resources_approved"]))
+            .replace("{afdian}", html.escape(AFDIAN_URL, quote=True)).replace("{nres}", str(st["resources_approved"]))
             .replace("{nsearch}", str(st["searches"]))
             .replace("{msg}", f'<div class="msg">{msg}</div>' if msg else ""))
 
-def admin_page(conn, key):
+def admin_key():
+    return os.environ.get("BAIZE_ADMIN_KEY", "")
+
+def make_session(key):
+    exp = int(time.time()) + SESSION_TTL; nonce = secrets.token_hex(8)
+    sig = hmac.new(key.encode(), f"{exp}.{nonce}".encode(), hashlib.sha256).hexdigest()
+    return f"{exp}.{nonce}.{sig}"
+
+def valid_session(key, value):
+    try:
+        exp, nonce, sig = (value or "").split(".")
+        if int(exp) < time.time(): return False
+        expect = hmac.new(key.encode(), f"{exp}.{nonce}".encode(), hashlib.sha256).hexdigest()
+        return hmac.compare_digest(sig, expect)
+    except (ValueError, AttributeError): return False
+
+def csrf_token(key, session):
+    return hmac.new(key.encode(), ("csrf:" + session).encode(), hashlib.sha256).hexdigest()[:32]
+
+ADMIN_CSS = ("<style>body{font-family:system-ui;background:#FAF6EE;padding:24px;max-width:880px;margin:auto}"
+             ".card{background:#fff;border:1px solid #e8dcc0;border-radius:12px;padding:14px;margin:10px 0}"
+             "button{background:#B28D3E;color:#fff;border:0;padding:8px 16px;border-radius:8px;cursor:pointer}"
+             "input{padding:10px;border:1px solid #d8c9a8;border-radius:8px;width:100%;box-sizing:border-box;margin:6px 0}</style>")
+
+def login_page(msg=""):
+    return ("<!doctype html><html lang=zh><head><meta charset=utf-8>"
+            "<meta name=viewport content='width=device-width,initial-scale=1'>" + ADMIN_CSS +
+            "</head><body><h1>BAIZE 后台登录</h1>"
+            + (f"<p>{html.escape(msg)}</p>" if msg else "")
+            + "<form method=post action=/admin/login>"
+              "<input type=password name=password placeholder=后台口令 autocomplete=current-password>"
+              "<button>登录</button></form></body></html>")
+
+def admin_page(conn, csrf=""):
     pend = conn.execute("SELECT * FROM resources WHERE status='pending' ORDER BY id").fetchall()
     orders = conn.execute("SELECT * FROM orders ORDER BY id DESC LIMIT 30").fetchall()
-    h = f"<h1>BAIZE 后台</h1><p>{html.escape(json.dumps(stats(conn), ensure_ascii=False))}</p><h2>待审核资源</h2>"
+    logs = conn.execute("SELECT * FROM audit_log ORDER BY id DESC LIMIT 20").fetchall()
+    h = f"<h1>BAIZE 后台</h1><p>{html.escape(json.dumps(stats(conn), ensure_ascii=False))}</p>"
+    h += ('<form method=post action=/admin/logout>'
+          f'<input type=hidden name=csrf value="{html.escape(csrf, quote=True)}"><button>退出登录</button></form>')
+    h += "<h2>待审核资源</h2>"
     for r in pend:
-        h += (f'<div class="card">BZ-{r["id"]} {html.escape(r["name"])} {html.escape(r["url"])} [{r["category"]}]'
-              f'<form method="post" action="/admin/action"><input type="hidden" name="key" value="{html.escape(key)}">'
+        h += (f'<div class="card">BZ-{r["id"]} {html.escape(r["name"])} {html.escape(r["url"])} [{html.escape(r["category"] or "")}]'
+              f'<form method="post" action="/admin/action"><input type="hidden" name="csrf" value="{html.escape(csrf, quote=True)}">'
               f'<input type="hidden" name="rid" value="{r["id"]}">'
               f'<button name="action" value="approve">通过</button> <button name="action" value="reject">拒绝</button></form></div>')
     h += "<h2>订单（核验爱发电截图后点开通）</h2>"
     for o in orders:
         h += (f'<div class="card">{o["order_no"]} {PLANS[o["plan"]]["name"]} ¥{o["amount"]:g} 资源#{o["resource_id"]} '
               f'{html.escape(o["advertiser"] or "")} {html.escape(o["contact"] or "")} 状态 {o["status"]}'
-              f'<form method="post" action="/admin/action"><input type="hidden" name="key" value="{html.escape(key)}">'
+              f'<form method="post" action="/admin/action"><input type="hidden" name="csrf" value="{html.escape(csrf, quote=True)}">'
               f'<input type="hidden" name="order_no" value="{o["order_no"]}">'
               f'<button name="action" value="confirm">核验开通</button> <button name="action" value="cancel">取消</button></form></div>')
+    h += "<h2>审计日志（最近 20 条）</h2>" + "".join(
+        f'<div class="card">{time.strftime("%m-%d %H:%M", time.localtime(l["created_at"]))} '
+        f'{html.escape(l["actor"] or "")} {html.escape(l["action"] or "")} {html.escape(l["detail"] or "")}</div>'
+        for l in logs)
     return ("<!doctype html><html lang=zh><head><meta charset=utf-8><meta name=viewport content='width=device-width,initial-scale=1'>"
-            "<style>body{font-family:system-ui;background:#FAF6EE;padding:24px;max-width:880px;margin:auto}"
-            ".card{background:#fff;border:1px solid #e8dcc0;border-radius:12px;padding:14px;margin:10px 0}"
-            "button{background:#B28D3E;color:#fff;border:0;padding:8px 16px;border-radius:8px;cursor:pointer}</style></head><body>"
-            + h + "</body></html>")
+            + ADMIN_CSS + "</head><body>" + h + "</body></html>")
+
+SECURITY_HEADERS = [
+    ("Content-Security-Policy", "default-src 'self'; style-src 'unsafe-inline'; img-src 'self' data:; "
+     "base-uri 'none'; form-action 'self'; frame-ancestors 'none'"),
+    ("X-Content-Type-Options", "nosniff"), ("X-Frame-Options", "DENY"),
+    ("Referrer-Policy", "no-referrer"),
+    ("Permissions-Policy", "camera=(), microphone=(), geolocation=()"),
+    ("Cache-Control", "no-store"),
+]
 
 def serve(port=None, host=None):
     port = port or int(os.environ.get("PORT", "8766"))
-    host = host or os.environ.get("HOST", "127.0.0.1")
+    host = host or os.environ.get("HOST", "127.0.0.1")  # 默认只绑本机；公网部署走反代 HTTPS
     seed(db())
     class H(BaseHTTPRequestHandler):
+        server_version = "BAIZE"; sys_version = ""  # 不暴露 Python 版本
+        timeout = 15  # 慢连接超时，防 Slowloris 占线程
         def log_message(self, *a): pass
-        def send_html(self, body, code=200):
-            b = body.encode(); self.send_response(code)
-            self.send_header("Content-Type", "text/html; charset=utf-8"); self.send_header("Content-Length", str(len(b)))
-            self.end_headers(); self.wfile.write(b)
-        def send_json(self, obj):
-            b = json.dumps(obj, ensure_ascii=False).encode(); self.send_response(200)
-            self.send_header("Content-Type", "application/json; charset=utf-8"); self.send_header("Content-Length", str(len(b)))
-            self.end_headers(); self.wfile.write(b)
+        def client_ip(self):
+            if os.environ.get("BAIZE_TRUST_PROXY") == "1":
+                xff = self.headers.get("X-Forwarded-For", "")
+                if xff: return xff.split(",")[0].strip()[:45]
+            return self.client_address[0]
+        def _headers(self, code, ctype, length, extra=()):
+            self.send_response(code)
+            self.send_header("Content-Type", ctype); self.send_header("Content-Length", str(length))
+            for k, v in SECURITY_HEADERS: self.send_header(k, v)
+            if self.headers.get("X-Forwarded-Proto") == "https":
+                self.send_header("Strict-Transport-Security", "max-age=31536000; includeSubDomains")
+            for k, v in extra: self.send_header(k, v)
+            self.end_headers()
+        def send_html(self, body, code=200, extra=()):
+            b = body.encode(); self._headers(code, "text/html; charset=utf-8", len(b), extra); self.wfile.write(b)
+        def send_json(self, obj, code=200):
+            b = json.dumps(obj, ensure_ascii=False).encode()
+            self._headers(code, "application/json; charset=utf-8", len(b)); self.wfile.write(b)
+        def session(self):
+            for part in (self.headers.get("Cookie") or "").split(";"):
+                k, _, v = part.strip().partition("=")
+                if k == "baize_admin": return v
+            return ""
+        def authed(self):
+            key = admin_key()
+            return len(key) >= ADMIN_KEY_MIN and valid_session(key, self.session())
+        def rate(self, bucket, limit, window):
+            return LIMITER.allow(f"{bucket}:{self.client_ip()}", limit, window)
+        def too_many(self):
+            return self.send_html("请求太频繁，请稍后再试", 429, [("Retry-After", "60")])
         def do_GET(self):
             conn = db(); u = urlparse(self.path); p = parse_qs(u.query)
-            g = lambda k: p.get(k, [""])[0]
+            g = lambda k: clean_text(p.get(k, [""])[0], 200)
+            if not self.rate("get", 300, 60): return self.too_many()
             if u.path.startswith("/go/"):
+                if not self.rate("go", 120, 60): return self.too_many()
                 try: rid = int(u.path.split("/")[2])
                 except Exception: return self.send_html("bad id", 400)
                 r = get_resource(conn, rid)
-                if not r or r["status"] != "approved": return self.send_html("资源不存在或未审核", 404)
-                click(conn, rid, int(g("camp")) if g("camp").isdigit() else None)
-                self.send_response(302); self.send_header("Location", r["url"]); self.end_headers(); return
-            if u.path == "/api/search":
-                return self.send_json(search(conn, g("q"), g("cat") or None, limit=30))
-            if u.path == "/api/stats":
-                return self.send_json(stats(conn))
+                if not r or r["status"] != "approved" or not valid_url(r["url"]):
+                    return self.send_html("资源不存在或未审核", 404)
+                click(conn, rid, int(g("camp")) if g("camp").isdigit() else None, ip=self.client_ip())
+                self._headers(302, "text/plain", 0, [("Location", r["url"])]); return
+            if u.path in ("/api/search", "/api/stats"):
+                if not self.rate("api", 60, 60): return self.too_many()
+                try:
+                    return self.send_json(search(conn, g("q"), g("cat") or None, limit=30)
+                                          if u.path == "/api/search" else stats(conn))
+                except ValueError as e: return self.send_json({"error": str(e)}, 400)
             if u.path == "/order":
+                if not self.rate("orderq", 20, 60): return self.too_many()
                 o = get_order(conn, g("no"))
                 msg = (f"订单 {o['order_no']}：{PLANS[o['plan']]['name']} ¥{o['amount']:g}，状态 {o['status']}"
                        + (f"，到期 {time.strftime('%Y-%m-%d', time.localtime(o['expires_at']))}" if o["expires_at"] else "")
                        ) if o else "⚠️ 订单不存在，请核对订单号"
                 return self.send_html(render(conn, "", "", html.escape(msg)))
             if u.path == "/admin":
-                key = os.environ.get("BAIZE_ADMIN_KEY", "")
-                if not key: return self.send_html("后台未启用：启动前设置环境变量 BAIZE_ADMIN_KEY=你自己的强口令")
-                if g("key") != key: return self.send_html("口令不对", 403)
-                return self.send_html(admin_page(conn, key))
-            self.send_html(render(conn, g("q"), g("cat")))
+                if len(admin_key()) < ADMIN_KEY_MIN:
+                    return self.send_html(f"后台未启用：设置环境变量 BAIZE_ADMIN_KEY（至少 {ADMIN_KEY_MIN} 位强口令）后重启")
+                if not self.authed(): return self.send_html(login_page())
+                return self.send_html(admin_page(conn, csrf_token(admin_key(), self.session())))
+            if u.path != "/": return self.send_html("not found", 404)
+            try: self.send_html(render(conn, g("q"), g("cat")))
+            except ValueError as e: self.send_html(render(conn, "", "", html.escape(f"⚠️ {e}")), 400)
         def do_POST(self):
             conn = db(); u = urlparse(self.path)
-            n = int(self.headers.get("Content-Length", 0))
-            p = parse_qs(self.rfile.read(n).decode()); g = lambda k: p.get(k, [""])[0]
+            try: n = int(self.headers.get("Content-Length", 0))
+            except ValueError: return self.send_html("bad request", 400)
+            if n < 0 or n > MAX_BODY: return self.send_html("请求体过大", 413)
+            if "application/x-www-form-urlencoded" not in (self.headers.get("Content-Type") or ""):
+                return self.send_html("unsupported media type", 415)
+            p = parse_qs(self.rfile.read(n).decode("utf-8", "replace"))
+            g = lambda k: p.get(k, [""])[0]
+            if not self.rate("post", 60, 60): return self.too_many()
             try:
+                if u.path == "/admin/login":
+                    if not self.rate("login", 5, 300):
+                        audit(conn, self.client_ip(), "admin:login:ratelimited"); return self.too_many()
+                    key = admin_key()
+                    if len(key) >= ADMIN_KEY_MIN and hmac.compare_digest(g("password"), key):
+                        sess = make_session(key); audit(conn, self.client_ip(), "admin:login:ok")
+                        secure = "; Secure" if self.headers.get("X-Forwarded-Proto") == "https" else ""
+                        return self.send_html(admin_page(conn, csrf_token(key, sess)), 200,
+                            [("Set-Cookie", f"baize_admin={sess}; Path=/admin; HttpOnly; SameSite=Strict; Max-Age={SESSION_TTL}{secure}")])
+                    audit(conn, self.client_ip(), "admin:login:fail")
+                    time.sleep(0.5)  # 失败延迟，拖慢爆破
+                    return self.send_html(login_page("口令不对"), 403)
+                if u.path == "/admin/logout":
+                    if not self.authed() or not hmac.compare_digest(g("csrf"), csrf_token(admin_key(), self.session())):
+                        return self.send_html("未登录或 CSRF 校验失败", 403)
+                    audit(conn, self.client_ip(), "admin:logout")
+                    return self.send_html(login_page("已退出"), 200,
+                        [("Set-Cookie", "baize_admin=; Path=/admin; HttpOnly; SameSite=Strict; Max-Age=0")])
                 if u.path == "/submit":
+                    if not self.rate("submit", 10, 3600): return self.too_many()
                     rid = submit(conn, g("name"), g("url"), g("type"), g("category"), "zh",
-                                 g("description"), g("tags"), permission=bool(g("permission")))
+                                 g("description"), g("tags"), permission=bool(g("permission")),
+                                 submitted_by="web:" + self.client_ip())
                     msg = f"✅ 已提交，审核编号 BZ-{rid}，状态 Pending，人工审核通过后进入搜索。审核通过后可用编号 {rid} 购买推荐位。"
                 elif u.path == "/order":
+                    if not self.rate("order", 20, 3600): return self.too_many()
                     no = create_order(conn, g("plan"), int(g("resource_id")), g("advertiser"), g("contact"), g("keyword"))
                     o = get_order(conn, no)
-                    msg = "✅ " + pay_instructions(no, o["amount"]) + f' <a href="{AFDIAN_URL}">去爱发电付款</a>'
+                    msg = "✅ " + pay_instructions(no, o["amount"]) + f' <a href="{html.escape(AFDIAN_URL, quote=True)}">去爱发电付款</a>'
                     return self.send_html(render(conn, "", "", msg))
                 elif u.path == "/admin/action":
-                    key = os.environ.get("BAIZE_ADMIN_KEY", "")
-                    if not key or g("key") != key: return self.send_html("口令不对", 403)
+                    if not self.authed(): return self.send_html("未登录", 403)
+                    if not hmac.compare_digest(g("csrf"), csrf_token(admin_key(), self.session())):
+                        audit(conn, self.client_ip(), "admin:csrf:fail")
+                        return self.send_html("CSRF 校验失败", 403)
                     if g("action") in ("approve", "reject"):
                         msg = f"资源 {g('rid')} 已{review(conn, int(g('rid')), g('action'), 'web-admin')}"
                     elif g("action") == "confirm":
@@ -461,13 +648,16 @@ def serve(port=None, host=None):
                     elif g("action") == "cancel":
                         o = cancel_order(conn, g("order_no"), "web-admin"); msg = f"订单 {o['order_no']} 已取消"
                     else: msg = "未知操作"
-                    return self.send_html(admin_page(conn, key) + f"<p>{html.escape(msg)}</p>")
+                    return self.send_html(admin_page(conn, csrf_token(admin_key(), self.session()))
+                                          + f"<p>{html.escape(msg)}</p>")
                 else:
                     return self.send_html("not found", 404)
             except (ValueError, TypeError) as e:
                 msg = f"⚠️ {e}"
             self.send_html(render(conn, "", "", html.escape(msg)))
-    print(f"BAIZE TG INDEX web: http://{host}:{port}  (后台 /admin?key=BAIZE_ADMIN_KEY)")
+        def _method_not_allowed(self): self.send_html("method not allowed", 405)
+        do_PUT = do_DELETE = do_PATCH = do_OPTIONS = _method_not_allowed
+    print(f"BAIZE TG INDEX web: http://{host}:{port}  (后台 /admin 登录，口令走 BAIZE_ADMIN_KEY)")
     ThreadingHTTPServer((host, port), H).serve_forever()
 
 # ---------- Telegram Bot (stdlib long polling, inline keyboards) ----------
@@ -487,6 +677,9 @@ def handle_callback(conn, data, uid="local"):
 
 def handle_text(conn, text, uid="local", admins=()):
     text = (text or "").strip()
+    if len(text) > 2000: return "⚠️ 消息太长，请缩短后再发。"
+    if uid != "local" and not LIMITER.allow(f"bot:{uid}", 30, 60):
+        return "请求太频繁，请一分钟后再试。"
     if text.startswith("/start") or text.startswith("/help"):
         return ("🐉 BAIZE TG INDEX｜白泽全球资源索引\n发现 AI、Web3、全球商业、开发者与知识资源。\n\n"
                 "/search 关键词 — 搜索已审核资源\n/categories — 五大分类\n"
@@ -578,11 +771,11 @@ def run_bot():
                 ("submit", "免费提交资源"), ("plans", "付费推荐位"), ("order", "下单"),
                 ("orderstatus", "查订单"), ("report", "举报"), ("myid", "我的ID"), ("help", "帮助")]])
     except Exception as e:
-        print("setMyCommands failed (non-fatal):", e)
+        print("setMyCommands failed (non-fatal):", redact(e))
     print("BAIZE TG INDEX bot polling… (Ctrl+C 停止)")
     while True:
         try: updates = api("getUpdates", offset=offset, timeout=30).get("result", [])
-        except Exception as e: print("poll error", e); time.sleep(3); continue
+        except Exception as e: print("poll error", redact(e)); time.sleep(3); continue
         for u in updates:
             offset = u["update_id"] + 1
             try:
@@ -601,7 +794,7 @@ def run_bot():
                 if text.startswith("/start"): kw["reply_markup"] = START_KB
                 api("sendMessage", **kw)
             except Exception as e:
-                print("update error", e)
+                print("update error", redact(e))
 
 def main(argv=None):
     ap = argparse.ArgumentParser(description="BAIZE TG INDEX 白泽全球资源索引")
@@ -646,8 +839,9 @@ def main(argv=None):
     elif a.cmd == "export":
         buf = io.StringIO(); w = csv.writer(buf)
         w.writerow(["id", "name", "url", "type", "category", "language", "description", "tags"])
+        safe = lambda v: "'" + str(v) if str(v or "")[:1] in "=+@\t\r" or str(v or "").startswith("-") else v
         for r in conn.execute("SELECT * FROM resources WHERE status='approved' ORDER BY category,id"):
-            w.writerow([r["id"], r["name"], r["url"], r["resource_type"], r["category"], r["language"], r["description"], r["tags"]])
+            w.writerow([r["id"], safe(r["name"]), r["url"], r["resource_type"], r["category"], r["language"], safe(r["description"]), safe(r["tags"])])
         print(buf.getvalue())
     elif a.cmd == "search":
         r = search(conn, " ".join(a.query), a.category)
