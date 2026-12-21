@@ -67,6 +67,12 @@ Bot 命令：`/start`（按钮菜单）`/search 关键词` `/categories`
 - 📊 统计：搜索只存查询哈希（不存原文），点击、举报、订单数据
 - 🌐 网页版 + 落地页（`docs/index.html`，可开 GitHub Pages）+ Docker/systemd 部署
 
+## 安全加固（防攻击）
+
+限流防刷、SQL 注入/XSS/CSRF/SSRF 防护、后台登录会话（口令不走 URL）+
+爆破限流、请求体上限、安全响应头、审计日志、密钥日志脱敏，攻击用例
+实测见 `tests/test_security.py`，说明见 [docs/SECURITY.md](docs/SECURITY.md)。
+
 ## 合规底线
 
 不抓取 Telegram 全站、不复制他人数据库、不做社工库/隐私查询、不索引未授权版权资源、
@@ -78,13 +84,14 @@ Bot 命令：`/start`（按钮菜单）`/search 关键词` `/categories`
 - [docs/ADVERTISER-KIT.md](docs/ADVERTISER-KIT.md) 广告主招募包与首单 7 天节奏
 - [docs/PRD.md](docs/PRD.md) 产品需求与路线
 - [docs/MONETIZATION.md](docs/MONETIZATION.md) 变现与收入模型（假设，非承诺）
+- [docs/SECURITY.md](docs/SECURITY.md) 防黑客攻击加固（限流/注入/XSS/CSRF/SSRF/审计）
 - [docs/COMPLIANCE.md](docs/COMPLIANCE.md) 合规与安全
 - [docs/schema.sql](docs/schema.sql) PostgreSQL/Supabase 版数据结构（扩容时用）
 
 ## 测试
 
 ```bash
-python3 -m unittest discover -s tests -v   # 8 项：提交审核/种子/订单全流程/Bot/网页
+python3 -m unittest discover -s tests -v   # 22 项：功能 8 + 攻击用例 14（注入/XSS/CSRF/SSRF/爆破/限流）
 ```
 
 MIT License。收入数字均为模型假设或演示订单，不构成承诺。
