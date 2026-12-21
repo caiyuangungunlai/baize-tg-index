@@ -1,0 +1,14 @@
+[Unit]
+Description=BAIZE TG INDEX Telegram Bot
+After=network-online.target
+
+[Service]
+WorkingDirectory=/opt/baize-tg-index
+Environment=BOT_TOKEN=REPLACE_WITH_YOUR_TOKEN
+Environment=ADMIN_IDS=REPLACE_WITH_YOUR_TG_ID
+ExecStart=/usr/bin/python3 baize_tg_index.py bot
+Restart=always
+RestartSec=5
+
+[Install]
+WantedBy=multi-user.target
