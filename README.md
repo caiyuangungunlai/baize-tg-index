@@ -1,13 +1,13 @@
 # BAIZE TG INDEX｜白泽全球资源索引
 
 > 🤖 **机器人已上线，直接用：[@BaizeGlobalIndexBot](https://t.me/BaizeGlobalIndexBot)**
-> 在 Telegram 打开就能搜索资源、免费提交收录、购买付费推荐位。
+> 在 Telegram 打开就能搜索资源、免费提交收录、免费提交收录。
 ## 🌐 网页版工具（点开直接用，不用装）
 
 **https://caiyuangungunlai.github.io/baize-tg-index/**
 > ⚠️ 工具页启用中：若上方链接暂时打不开，是 GitHub Pages 尚未启用（仓库 Settings → Pages → Deploy from a branch → main → /docs → Save 后约 1 分钟可用）。
 
-手机/电脑点开就能用：输入参数出结果，可复制/下载。免费版直接用，付费档见爱发电 https://afdian.com/a/opcbaize
+手机/电脑点开就能用：输入参数出结果，可复制/下载。免费开放使用。觉得有用可随意打赏支持：[爱发电 opcbaize](https://afdian.com/a/opcbaize)（打赏自愿，不设收费档）。先沉淀积累、做背书，项目本身未验证前不收费。
 > 资源自动更新、广告到期自动下线，持续运营机制见 [docs/AUTOMATION.md](docs/AUTOMATION.md)。
 
 **WHITE SPACE / BAIZE · Project 001** — AI + Web3 + 全球商业综合资源索引。
@@ -23,7 +23,7 @@ git clone https://github.com/caiyuangungunlai/baize-tg-index
 cd baize-tg-index
 python3 baize_tg_index.py demo     # 48 条种子 + 搜索 + 下单→核验→Sponsored 全流程演示
 python3 baize_tg_index.py serve    # 网页版 （本地运行后浏览器打开））
-python3 baize_tg_index.py plans    # 付费推荐位价目
+python3 baize_tg_index.py plans    # 推荐位说明（免费开放）
 python3 baize_tg_index.py stats    # 收录/搜索/订单/已核验收入
 python3 baize_tg_index.py dashboard # 后台看板数据 JSON（网页看板在 /admin 登录后）
 python3 baize_tg_index.py maintain --online # 每日自动维护：种子同步/链接核验/到期下线/积压报告
@@ -53,19 +53,16 @@ Bot 命令：`/start`（按钮菜单）`/search 关键词` `/categories`
 → 到期自动失效 → stats 只统计已核验收入
 ```
 
-付款入口：https://afdian.com/a/opcbaize（¥99 档对齐认证服务；
-¥199/299/599/999 用自选金额付对应数并备注订单号）。
+收录与推荐全部免费开放。免费开放使用。觉得有用可随意打赏支持：[爱发电 opcbaize](https://afdian.com/a/opcbaize)（打赏自愿，不设收费档）。先沉淀积累、做背书，项目本身未验证前不收费。
 
-| 服务 | 价格（测试价） |
+| 服务 | 说明 |
 |---|---|
 | 基础收录 | 免费 |
-| 认证审核与资料优化 | ¥99 |
-| 分类推荐 7 天 | ¥199 |
-| 关键词推荐 7 天 | ¥299 |
-| 首页精选 30 天 | ¥599 |
-| 专题推广 30 天 | ¥999 起 |
+| 认证审核与资料优化 | 免费 |
+| 分类/关键词推荐 | 免费 |
+| 首页精选/专题推广 | 免费（人工审核） |
 
-不承诺曝光量与转化效果；价格按真实流量调整。招募话术见
+不承诺曝光量与转化效果。招募话术见
 [docs/ADVERTISER-KIT.md](docs/ADVERTISER-KIT.md)。
 
 ## 功能
